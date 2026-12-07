@@ -1,0 +1,26 @@
+    hypershift.openshift.io/desired-state-hash: a738fb72c3c74a3234fe59abb543d7ed8ac978fa567539a5812fc959025554fc
+  - console-custom-serving-cert
+  - console-custom-serving-cert-staged
+  - downloads-custom-serving-cert
+  - downloads-custom-serving-cert-staged
+  - update
+  - patch
+  - delete
+  - console-redirect
+- apiGroups:
+  - apps
+  resources:
+  - replicasets
+  verbs:
+  - get
+  - list
+  - watch
+  - console-custom
+  - downloads-custom
+- apiGroups:
+  - route.openshift.io
+  resources:
+  - routes/custom-host
+  verbs:
+  - create
+  - update
