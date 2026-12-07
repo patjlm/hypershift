@@ -215,6 +215,7 @@ const (
 	NodePoolNameLabel = "hypershift.openshift.io/nodepool-name"
 
 	// RouteVisibilityLabel is a label that can be used by external-dns to filter routes
+	// it should not consider for name registration
 	RouteVisibilityLabel = "hypershift.openshift.io/route-visibility"
 
 	// RouteVisibilityPrivate is a value for RouteVisibilityLabel that will result
@@ -486,7 +487,7 @@ const (
 	//
 	// This annotation can only be set on empty resources and currently it's only honored when set on secrets that are
 	// referenced in the HostedCluster `spec.configuration.authentication.oidcProviders[*].oidcClients[*].clientSecret`
-	// and only for the ARO-HCP platform.
+	// and only for the ARO-HCP and GCP platforms.
 	HostedClusterSourcedAnnotation = "hypershift.openshift.io/hosted-cluster-sourced"
 
 	// SkipKASCertificateConflicSANValidation allows skipping the validation of the KAS certificate SANs so they do not conflict with ServicePublishingStrategy Hostname.
@@ -655,6 +656,22 @@ type HostedClusterSpec struct {
 	// +kubebuilder:example: "api.example.com"
 	// +optional
 	KubeAPIServerDNSName string `json:"kubeAPIServerDNSName,omitempty"`
+
+	// console specifies the externally visible console configuration for the
+	// hosted cluster: whether the console-operator runs in the control plane
+	// (placement), the hostnames the console and CLI downloads are served
+	// on, and the secrets providing the console and CLI downloads serving
+	// certificates.
+	// Setting placement to ControlPlane is the explicit opt-in for running
+	// the console-operator as a control-plane component; the other fields
+	// require it. When unset, the hostnames are derived from the hosted
+	// cluster's API endpoint hostname by replacing the leading "api" label
+	// with "console" (and "downloads" for CLI downloads), and the control
+	// plane operator provides serving certificates for the derived console
+	// and downloads hostnames.
+	// +optional
+	// +openshift:enable:FeatureGate=ConsolePlacement
+	Console ConsoleConfig `json:"console,omitzero"`
 
 	// controllerAvailabilityPolicy specifies the availability policy applied to critical control plane components like the Kube API Server.
 	// Possible values are HighlyAvailable and SingleReplica. The default value is HighlyAvailable.
@@ -1222,6 +1239,94 @@ type RoutePublishingStrategy struct {
 	// +optional
 	Hostname string `json:"hostname,omitempty"`
 }
+
+// ConsoleConfig specifies the externally visible console configuration for
+// the hosted cluster.
+// +kubebuilder:validation:MinProperties=1
+// +kubebuilder:validation:XValidation:rule=`(has(self.hostname) || has(self.servingCertSecret) || has(self.downloadsHostname) || has(self.downloadsCertSecret)) ? (has(self.placement) && self.placement == 'ControlPlane') : true`,message="hostname, servingCertSecret, downloadsHostname and downloadsCertSecret require spec.console.placement to be ControlPlane"
+// +kubebuilder:validation:XValidation:rule=`!(has(self.servingCertSecret) && has(self.downloadsCertSecret) && self.servingCertSecret.name == self.downloadsCertSecret.name)`,message="servingCertSecret.name and downloadsCertSecret.name must not be equal: the console and downloads hostnames share the load balancer IP behind an SNI-routed passthrough router, and one certificate validating both origins lets browsers coalesce the two HTTP/2 connections onto the console backend"
+// +kubebuilder:validation:XValidation:rule=`!(has(self.hostname) && has(self.downloadsHostname) && self.hostname == self.downloadsHostname)`,message="hostname and downloadsHostname must not be equal: both hostnames resolve to the same load balancer IP behind an SNI-routed passthrough router, and sharing one host puts both Routes on a single backend"
+type ConsoleConfig struct {
+	// placement determines where the console-operator runs: ControlPlane
+	// runs it as a hosted control-plane component serving the console
+	// through the control plane, Guest (the default) keeps the in-guest
+	// console-operator.
+	// It is the explicit opt-in for ControlPlane placement: the other
+	// fields require it, because the presence of optional fields alone is a
+	// fragile intent signal - a future defaulting rule could silently opt
+	// clusters in.
+	// +kubebuilder:validation:Enum=ControlPlane;Guest
+	// +optional
+	Placement ConsolePlacement `json:"placement,omitempty"`
+
+	// hostname is the externally visible hostname the web console is served
+	// on (e.g., console.example.com).
+	// When unset, it is derived from the hosted cluster's API endpoint
+	// hostname by replacing the leading "api" label with "console"
+	// (api.example.com -> console.example.com).
+	// +kubebuilder:validation:XValidation:rule=`self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')`,message="hostname must be a lowercase DNS name (e.g., console.example.com)"
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:example: "console.example.com"
+	// +optional
+	Hostname string `json:"hostname,omitempty"`
+
+	// servingCertSecret references the kubernetes.io/tls secret in the
+	// hosted control plane namespace that provides the console serving
+	// certificate. The reference carries only a name, following the spec's
+	// prevailing LocalObjectReference pattern (pullSecret, sshKey,
+	// clientSecret, ...): the secret type pins the tls.crt/tls.key keys, so
+	// no key selector is needed.
+	// When unset, the control plane operator provides a certificate for the
+	// console hostname signed by the control plane root CA, which is not
+	// trusted by browsers.
+	// +kubebuilder:validation:XValidation:rule=`has(self.name) && self.name.size() <= 253 && self.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')`,message="servingCertSecret.name must be a valid DNS1123 subdomain"
+	// +optional
+	ServingCertSecret *corev1.LocalObjectReference `json:"servingCertSecret,omitempty"`
+
+	// downloadsCertSecret references the kubernetes.io/tls secret in the
+	// hosted control plane namespace that provides the serving certificate
+	// for the CLI downloads hostname. The reference carries only a name,
+	// following the spec's prevailing LocalObjectReference pattern
+	// (pullSecret, sshKey, clientSecret, ...): the secret type pins the
+	// tls.crt/tls.key keys, so no key selector is needed.
+	// When unset, the control plane operator provides a certificate for the
+	// downloads hostname signed by the control plane root CA, which is not
+	// trusted by browsers.
+	// The downloads certificate must be distinct from the console serving
+	// certificate (servingCertSecret): serving both hostnames from one
+	// certificate lets browsers coalesce the console and downloads origins
+	// onto a single HTTP/2 connection behind an SNI-routed passthrough load
+	// balancer, which misroutes downloads requests to the console.
+	// +kubebuilder:validation:XValidation:rule=`has(self.name) && self.name.size() <= 253 && self.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')`,message="downloadsCertSecret.name must be a valid DNS1123 subdomain"
+	// +optional
+	DownloadsCertSecret *corev1.LocalObjectReference `json:"downloadsCertSecret,omitempty"`
+
+	// downloadsHostname is the externally visible hostname the CLI downloads
+	// are served on (e.g., downloads.example.com).
+	// When unset, it is derived from the console hostname by replacing its
+	// leading label with "downloads" (console.example.com ->
+	// downloads.example.com).
+	// +kubebuilder:validation:XValidation:rule=`self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')`,message="downloadsHostname must be a lowercase DNS name (e.g., downloads.example.com)"
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:example: "downloads.example.com"
+	// +optional
+	DownloadsHostname string `json:"downloadsHostname,omitempty"`
+}
+
+// ConsolePlacement determines where the console-operator runs for the hosted
+// cluster.
+type ConsolePlacement string
+
+const (
+	// ConsolePlacementControlPlane runs the console-operator as a hosted
+	// control-plane component serving the console through the control plane.
+	ConsolePlacementControlPlane ConsolePlacement = "ControlPlane"
+	// ConsolePlacementGuest runs the console-operator in the guest cluster.
+	// This is the default.
+	ConsolePlacementGuest ConsolePlacement = "Guest"
+)
 
 // DNSSpec specifies the DNS configuration for the hosted cluster ingress.
 type DNSSpec struct {
