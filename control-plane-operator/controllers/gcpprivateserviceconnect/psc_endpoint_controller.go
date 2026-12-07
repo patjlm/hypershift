@@ -149,10 +149,11 @@ func (r *GCPPrivateServiceConnectReconciler) SetupWithManager(mgr ctrl.Manager) 
 			MaxConcurrentReconciles: 10,
 		}).
 		Watches(&hyperv1.HostedControlPlane{}, handler.Funcs{UpdateFunc: r.enqueueOnAccessOrResourceLabelsChange(mgr.GetLogger())}).
-		// The console and downloads Routes are created by the console-operator
-		// (they carry no owner references) and hold the hostnames this
-		// controller publishes through the ExternalName services; without a
-		// watch, a newly created Route only converges on the periodic requeue.
+		// The console ExternalName services derive their hostnames from the
+		// HCP's console configuration (see hcpExternalNamesGCP), not from the
+		// Route objects; this watch merely triggers reconciliation when the
+		// CPO-owned console and downloads Routes change, so the services
+		// follow route creation without waiting for the periodic requeue.
 		// The controller is only set up on clusters with the Route CRD
 		// (see setupPrivatePlatformControllers).
 		Watches(&routev1.Route{}, handler.Funcs{

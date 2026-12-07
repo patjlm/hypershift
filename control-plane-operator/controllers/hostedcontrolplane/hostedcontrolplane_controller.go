@@ -452,10 +452,11 @@ func (r *HostedControlPlaneReconciler) eventHandlers(scheme *runtime.Scheme, res
 	}
 	if r.ManagementClusterCapabilities.Has(capabilities.CapabilityRoute) {
 		handlers = append(handlers, eventHandler{obj: &routev1.Route{}, handler: handler.EnqueueRequestForOwner(scheme, restMapper, &hyperv1.HostedControlPlane{})})
-		// The console-operator-created console and downloads Routes carry no
-		// owner references, so the owner-ref watch above misses them; the CPO
-		// labels them per the HCP's visibility and the router serves them, so
-		// without this watch they only converge on the periodic requeue.
+		// The operator-created custom console Routes carry no owner
+		// references, so the owner-ref watch above misses them (the CPO-owned
+		// default Routes carry the HCP owner reference). This watch maps the
+		// ownerless console operand Routes to their HCP so their changes
+		// converge without waiting for the periodic requeue.
 		handlers = append(handlers, eventHandler{obj: &routev1.Route{}, handler: handler.EnqueueRequestsFromMapFunc(r.hostedControlPlaneForConsoleRoute)})
 	}
 
@@ -2574,16 +2575,6 @@ func (r *HostedControlPlaneReconciler) markConsolePlacementOperandsAttempted(ctx
 	return nil
 }
 
-// reconcileConsolePlacement reconciles the console placement state of the
-// HCP: the ValidConsoleConfiguration condition reporting the shared
-// placement gate, and the cleanup of the console-operator's operand
-// resources when the gate is off (spec.console cleared or placement set to
-// Guest, or the gate failing: feature gate, platform, capability, release
-// floor, hostname). The placement evaluation is passed in by the caller
-// (reconcileCPOV2), which also consumes it for the console Routes it owns
-// while the gate passes. The operand resources carry no owner references in
-// placement mode, so they would otherwise keep running and keep the router
-// and external-dns routing to them after an opt-out.
 // reconcileConsoleOperandRoutes reconciles the CPO-owned default console
 // and downloads Routes (the platform hostnames, targeting the operator's
 // Services) while the console placement gate passes. The operator's custom
@@ -2601,6 +2592,16 @@ func (r *HostedControlPlaneReconciler) reconcileConsoleOperandRoutes(ctx context
 	return nil
 }
 
+// reconcileConsolePlacement reconciles the console placement state of the
+// HCP: the ValidConsoleConfiguration condition reporting the shared
+// placement gate, and the cleanup of the console-operator's operand
+// resources when the gate is off (spec.console cleared or placement set to
+// Guest, or the gate failing: feature gate, platform, capability, release
+// floor, hostname). The placement evaluation is passed in by the caller
+// (reconcileCPOV2), which also consumes it for the console Routes it owns
+// while the gate passes. The operand resources carry no owner references in
+// placement mode, so they would otherwise keep running and keep the router
+// and external-dns routing to them after an opt-out.
 func (r *HostedControlPlaneReconciler) reconcileConsolePlacement(ctx context.Context, hcp *hyperv1.HostedControlPlane, userReleaseImageProvider imageprovider.ReleaseImageProvider, placement consoleoperatorv2.ConsolePlacement) error {
 	gateEnabled := featuregates.Gate().Enabled(featuregates.ConsolePlacement)
 	if err := r.reconcileValidConsoleConfigurationCondition(ctx, hcp, userReleaseImageProvider, gateEnabled, r.ImageOverrides); err != nil {
