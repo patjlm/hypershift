@@ -215,7 +215,6 @@ const (
 	NodePoolNameLabel = "hypershift.openshift.io/nodepool-name"
 
 	// RouteVisibilityLabel is a label that can be used by external-dns to filter routes
-	// it should not consider for name registration
 	RouteVisibilityLabel = "hypershift.openshift.io/route-visibility"
 
 	// RouteVisibilityPrivate is a value for RouteVisibilityLabel that will result
