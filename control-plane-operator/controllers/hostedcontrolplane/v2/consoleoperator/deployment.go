@@ -44,10 +44,6 @@ func adaptDeployment(cpContext component.WorkloadContext, deployment *appsv1.Dep
 				"--console-url=https://"+consoleCfg.ConsoleHostname,
 				"--downloads-url=https://"+consoleCfg.DownloadsHostname,
 			)
-			// CPO labels and admits them (and, on private clusters, provides
-			// their DNS via the PSC ExternalName services). The flag stays
-			// untouched for deployers that want the operator to manage the
-			// Route host explicitly.
 			// --console-route-hostname is deliberately not passed: the CPO
 			// owns the default console and downloads Routes and creates them
 			// from the platform hostnames (the --console-url/--downloads-url

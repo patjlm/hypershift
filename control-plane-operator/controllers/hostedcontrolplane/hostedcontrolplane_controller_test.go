@@ -30,6 +30,7 @@ import (
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/kas"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/pki"
+	consoleoperatorv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/consoleoperator"
 	endpointresolverv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/endpoint_resolver"
 	etcdv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/etcd"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/fg"
@@ -83,6 +84,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/clock"
 	testingclock "k8s.io/utils/clock/testing"
@@ -594,6 +596,306 @@ func newEtcdTestHCP(managementType hyperv1.EtcdManagementType) *hyperv1.HostedCo
 		}
 	}
 	return hcp
+}
+
+func TestReconcileValidConsoleConfigurationCondition(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name           string
+		console        hyperv1.ConsoleConfig
+		platform       hyperv1.PlatformType
+		apiHost        string
+		userVersion    string
+		featureGateOn  bool
+		imageOverrides sets.Set[string]
+		expectedStatus metav1.ConditionStatus
+		expectedReason string
+		expectMessage  string
+	}{
+		{
+			name:           "When the placement resolves, it should report a valid configuration",
+			console:        hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
+			platform:       hyperv1.GCPPlatform,
+			apiHost:        "api.example.com",
+			userVersion:    "5.1.0-ec.3",
+			featureGateOn:  true,
+			expectedStatus: metav1.ConditionTrue,
+			expectedReason: "ConsoleConfigurationValid",
+		},
+		{
+			name:           "When the feature gate is disabled, it should report the feature gate reason",
+			console:        hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
+			platform:       hyperv1.GCPPlatform,
+			userVersion:    "5.1.0-ec.3",
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: "ConsoleFeatureGateDisabled",
+		},
+		{
+			name:           "When the platform is not GCP, it should report the platform reason",
+			console:        hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
+			platform:       hyperv1.AWSPlatform,
+			userVersion:    "5.1.0-ec.3",
+			featureGateOn:  true,
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: "ConsolePlatformUnsupported",
+		},
+		{
+			name: "When the hostname cannot be derived from the API endpoint, it should tell the user to set spec.console.hostname",
+			console: hyperv1.ConsoleConfig{
+				// Console placement is requested without an explicit hostname,
+				// so the console hostname must be derived from the endpoint.
+				Placement: hyperv1.ConsolePlacementControlPlane,
+			},
+			platform:       hyperv1.GCPPlatform,
+			apiHost:        "k8s-123.elb.amazonaws.com",
+			userVersion:    "5.1.0-ec.3",
+			featureGateOn:  true,
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: "ConsoleHostnameNotDerivable",
+			expectMessage:  "set spec.console.hostname explicitly",
+		},
+		{
+			name:           "When the user release is below the floor, it should report the unsupported release",
+			console:        hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
+			platform:       hyperv1.GCPPlatform,
+			userVersion:    "4.21.0",
+			featureGateOn:  true,
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: "ConsoleReleaseUnsupported",
+		},
+		{
+			name:           "When the user release is a 5.0.x payload, it should report the unsupported release",
+			console:        hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
+			platform:       hyperv1.GCPPlatform,
+			userVersion:    "5.0.3",
+			featureGateOn:  true,
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: "ConsoleReleaseUnsupported",
+		},
+		{
+			name:           "When the console image is overridden, it should report a valid configuration",
+			console:        hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
+			platform:       hyperv1.GCPPlatform,
+			userVersion:    "5.0.3",
+			featureGateOn:  true,
+			imageOverrides: sets.New("console"),
+			expectedStatus: metav1.ConditionTrue,
+			expectedReason: "ConsoleConfigurationValid",
+		},
+		{
+			name:           "When only a different image is overridden, it should report the unsupported release",
+			console:        hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
+			platform:       hyperv1.GCPPlatform,
+			userVersion:    "5.0.3",
+			featureGateOn:  true,
+			imageOverrides: sets.New("cli-artifacts"),
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: "ConsoleReleaseUnsupported",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			g := NewWithT(t)
+
+			hcp := &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test", Name: "test", UID: "test-hcp-uid"},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Platform: hyperv1.PlatformSpec{Type: tc.platform},
+					Console:  tc.console,
+				},
+				Status: hyperv1.HostedControlPlaneStatus{
+					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: tc.apiHost},
+				},
+			}
+			r := &HostedControlPlaneReconciler{
+				Client: fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hcp).WithStatusSubresource(hcp).Build(),
+			}
+
+			err := r.reconcileValidConsoleConfigurationCondition(t.Context(), hcp, testutil.FakeImageProvider(testutil.WithVersion(tc.userVersion)), tc.featureGateOn, tc.imageOverrides)
+			g.Expect(err).ToNot(HaveOccurred())
+
+			condition := meta.FindStatusCondition(hcp.Status.Conditions, string(hyperv1.ValidConsoleConfiguration))
+			g.Expect(condition).ToNot(BeNil())
+			g.Expect(condition.Status).To(Equal(tc.expectedStatus))
+			g.Expect(condition.Reason).To(Equal(tc.expectedReason))
+			if tc.expectMessage != "" {
+				g.Expect(condition.Message).To(ContainSubstring(tc.expectMessage))
+			}
+		})
+	}
+
+	t.Run("When console placement is not requested, it should remove a stale condition", func(t *testing.T) {
+		t.Parallel()
+
+		g := NewWithT(t)
+
+		hcp := &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test", Name: "test", UID: "test-hcp-uid"},
+			Status: hyperv1.HostedControlPlaneStatus{Conditions: []metav1.Condition{{
+				Type:   string(hyperv1.ValidConsoleConfiguration),
+				Status: metav1.ConditionFalse,
+				Reason: "ConsoleHostnameNotDerivable",
+			}}},
+		}
+		r := &HostedControlPlaneReconciler{
+			Client: fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hcp).WithStatusSubresource(hcp).Build(),
+		}
+
+		err := r.reconcileValidConsoleConfigurationCondition(t.Context(), hcp, nil, false, nil)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(meta.FindStatusCondition(hcp.Status.Conditions, string(hyperv1.ValidConsoleConfiguration))).To(BeNil())
+	})
+}
+
+func TestCleanupConsoleOperatorOperands(t *testing.T) {
+	t.Parallel()
+
+	const ns = "clusters-test"
+
+	newObject := func(obj client.Object) client.Object {
+		obj.SetNamespace(ns)
+		return obj
+	}
+	// The operand resources the console-operator leaves behind when console
+	// placement is turned off: the CPO-owned default Routes and the
+	// operator-owned custom Routes go with them.
+	operandResources := []client.Object{
+		newObject(manifests.ConsoleOperandDeployment(ns)),
+		newObject(manifests.DownloadsOperandDeployment(ns)),
+		newObject(manifests.ConsoleOperandService(ns)),
+		newObject(manifests.DownloadsOperandService(ns)),
+		newObject(manifests.ConsoleOperandPodDisruptionBudget(ns)),
+		newObject(manifests.DownloadsOperandPodDisruptionBudget(ns)),
+		newObject(manifests.ConsoleRoute(ns)),
+		newObject(manifests.DownloadsRoute(ns)),
+		newObject(manifests.ConsoleCustomRoute(ns)),
+		newObject(manifests.DownloadsCustomRoute(ns)),
+	}
+	for _, cm := range manifests.ConsoleOperandConfigMaps(ns) {
+		operandResources = append(operandResources, newObject(cm))
+	}
+	for _, secret := range manifests.ConsoleOperandSecrets(ns) {
+		operandResources = append(operandResources, newObject(secret))
+	}
+
+	// The custom-certificate carries: a marked copy the console-operator
+	// wrote is removed; a foreign object that merely shares a carry's name
+	// (no managed-copy mark) survives.
+	markedCarrySecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Namespace: ns,
+		Name:      "console-custom-serving-cert",
+		Annotations: map[string]string{
+			manifests.ConsoleOperatorManagedCopyAnnotation: "true",
+		},
+	}}
+	foreignCarrySecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Namespace: ns,
+		Name:      "downloads-custom-serving-cert-staged",
+	}}
+
+	// A user-provided serving certificate secret (spec.console.
+	// servingCertSecret) and a secret that merely shares a fallback's
+	// name without having been written by the apply machinery must survive;
+	// the CPO-written fallback (desired-state hash annotation) must not.
+	userCertSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "my-console-cert"}}
+	foreignFallbackSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: consoleoperatorv2.ConsoleServingCertSecretName}}
+	cpoFallbackSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Namespace: ns,
+		Name:      consoleoperatorv2.DownloadsServingCertSecretName,
+		Annotations: map[string]string{
+			upsert.DesiredStateHashAnnotation: "hash",
+		},
+	}}
+
+	// An unrelated object with the operand's trusted-ca-bundle-like name
+	// shape (the CPO's own CA bundle ConfigMap) must survive: it is not one
+	// of the operand's fixed names.
+	cpoManagedCABundle := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "trusted-ca-bundle-managed"}}
+
+	objects := append(operandResources, markedCarrySecret, foreignCarrySecret, userCertSecret, foreignFallbackSecret, cpoFallbackSecret, cpoManagedCABundle)
+	c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(objects...).Build()
+	r := &HostedControlPlaneReconciler{Client: c}
+
+	// an HCP that opted in (the marker was persisted before the first
+	// placement side effect) and has since opted out: the cleanup runs
+	hcp := &hyperv1.HostedControlPlane{ObjectMeta: metav1.ObjectMeta{
+		Namespace: ns,
+		Name:      "test",
+		Annotations: map[string]string{
+			consolePlacementOperandsAttemptedAnnotation: "true",
+		},
+	}}
+	err := r.cleanupConsoleOperatorOperands(t.Context(), hcp, true)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+
+	g := NewWithT(t)
+	for _, obj := range operandResources {
+		g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(obj), obj.DeepCopyObject().(client.Object))).To(HaveOccurred(), "expected %T %s to be deleted", obj, obj.GetName())
+	}
+	for _, obj := range []client.Object{userCertSecret, foreignCarrySecret, foreignFallbackSecret, cpoManagedCABundle} {
+		g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(obj), obj.DeepCopyObject().(client.Object))).ToNot(HaveOccurred(), "expected %T %s to survive", obj, obj.GetName())
+	}
+	g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(cpoFallbackSecret), &corev1.Secret{})).To(HaveOccurred(), "expected the CPO-written fallback secret to be deleted")
+	g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(markedCarrySecret), &corev1.Secret{})).To(HaveOccurred(), "expected the marked custom-cert carry secret to be deleted")
+}
+
+// TestCleanupConsoleOperatorOperandsNeverOptedIn covers the annotation
+// gate: an HCP that never opted into console placement carries no
+// console-placement-operands-attempted marker, so the cleanup is a provable
+// no-op — objects sharing the fixed operand names survive and no delete is
+// even attempted.
+func TestCleanupConsoleOperatorOperandsNeverOptedIn(t *testing.T) {
+	t.Parallel()
+
+	const ns = "clusters-test"
+
+	newObject := func(obj client.Object) client.Object {
+		obj.SetNamespace(ns)
+		return obj
+	}
+
+	// foreign objects sharing the operand fixed names: without the gate
+	// every one of them would be deleted by name
+	objects := []client.Object{
+		newObject(manifests.ConsoleOperandDeployment(ns)),
+		newObject(manifests.DownloadsOperandService(ns)),
+		newObject(manifests.ConsoleOperandPodDisruptionBudget(ns)),
+	}
+	for _, cm := range manifests.ConsoleOperandConfigMaps(ns) {
+		objects = append(objects, newObject(cm))
+	}
+	for _, secret := range manifests.ConsoleOperandSecrets(ns) {
+		objects = append(objects, newObject(secret))
+	}
+
+	deletes := 0
+	c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
+		Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			deletes++
+			return cl.Delete(ctx, obj, opts...)
+		},
+	}).Build()
+	r := &HostedControlPlaneReconciler{Client: c}
+
+	// no consolePlacementOperandsAttemptedAnnotation: never opted in
+	hcp := &hyperv1.HostedControlPlane{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "test"}}
+	if err := r.cleanupConsoleOperatorOperands(t.Context(), hcp, true); err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+
+	if deletes != 0 {
+		t.Errorf("expected zero delete calls for a never-opted-in HCP, got %d", deletes)
+	}
+	g := NewWithT(t)
+	for _, obj := range objects {
+		g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(obj), obj.DeepCopyObject().(client.Object))).ToNot(HaveOccurred(), "expected %T %s to survive", obj, obj.GetName())
+	}
 }
 
 type etcdTestOperations struct {
@@ -1450,13 +1752,13 @@ func TestEventHandling(t *testing.T) {
 	}
 
 	eventHandlerList := r.eventHandlers(c.Scheme(), c.RESTMapper())
-	eventHandlersByObject := make(map[schema.GroupVersionKind]handler.EventHandler, len(eventHandlerList))
-	for _, handler := range eventHandlerList {
-		gvk, err := apiutil.GVKForObject(handler.obj, api.Scheme)
+	eventHandlersByObject := make(map[schema.GroupVersionKind][]handler.EventHandler, len(eventHandlerList))
+	for _, eventHandler := range eventHandlerList {
+		gvk, err := apiutil.GVKForObject(eventHandler.obj, api.Scheme)
 		if err != nil {
-			t.Errorf("failed to get gvk for %T: %v", handler.obj, err)
+			t.Errorf("failed to get gvk for %T: %v", eventHandler.obj, err)
 		}
-		eventHandlersByObject[gvk] = handler.handler
+		eventHandlersByObject[gvk] = append(eventHandlersByObject[gvk], eventHandler.handler)
 	}
 
 	for _, createdObject := range c.created {
@@ -1465,18 +1767,53 @@ func TestEventHandling(t *testing.T) {
 			if err != nil {
 				t.Fatalf("failed to get gvk for %T: %v", createdObject, err)
 			}
-			handler, found := eventHandlersByObject[gvk]
+			handlers, found := eventHandlersByObject[gvk]
 			if !found {
 				t.Fatalf("reconciler creates %T but has no handler for them", createdObject)
 			}
 
-			fakeQueue := &createTrackingWorkqueue{}
-			handler.Create(t.Context(), event.CreateEvent{Object: createdObject}, fakeQueue)
-
-			if len(fakeQueue.items) != 1 || fakeQueue.items[0].Namespace != hcp.Namespace || fakeQueue.items[0].Name != hcp.Name {
-				t.Errorf("object %+v didn't correctly create event", createdObject)
+			// A GVK can carry more than one handler (e.g. Routes: owner-ref
+			// based plus the console operand's name-based one); the object is
+			// handled correctly when any of them enqueues it.
+			var handled bool
+			var queueItems []reconcile.Request
+			for _, handler := range handlers {
+				fakeQueue := &createTrackingWorkqueue{}
+				handler.Create(t.Context(), event.CreateEvent{Object: createdObject}, fakeQueue)
+				queueItems = append(queueItems, fakeQueue.items...)
+				if len(fakeQueue.items) == 1 && fakeQueue.items[0].Namespace == hcp.Namespace && fakeQueue.items[0].Name == hcp.Name {
+					handled = true
+				}
+			}
+			if !handled {
+				t.Errorf("object %+v didn't correctly create event (queued: %+v)", createdObject, queueItems)
 			}
 		})
+	}
+}
+
+func TestHostedControlPlaneForConsoleRoute(t *testing.T) {
+	t.Parallel()
+
+	const ns = "clusters-test"
+
+	hcp := &hyperv1.HostedControlPlane{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "test"}}
+	r := &HostedControlPlaneReconciler{
+		Client: fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hcp).Build(),
+	}
+
+	for _, name := range manifests.ConsoleOperandRouteNames() {
+		requests := r.hostedControlPlaneForConsoleRoute(t.Context(), &routev1.Route{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}})
+		if len(requests) != 1 || requests[0].Namespace != ns || requests[0].Name != "test" {
+			t.Errorf("expected the %s route to map to the HostedControlPlane, got %+v", name, requests)
+		}
+	}
+
+	// Routes that are not the console operand's (they carry HCP owner
+	// references and are handled by the owner-ref watch) must not map.
+	requests := r.hostedControlPlaneForConsoleRoute(t.Context(), &routev1.Route{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "oauth"}})
+	if len(requests) != 0 {
+		t.Errorf("expected no request for a non-console route, got %+v", requests)
 	}
 }
 

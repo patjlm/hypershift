@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
 	"github.com/openshift/hypershift/support/upsert"
 
 	routev1 "github.com/openshift/api/route/v1"
@@ -130,7 +131,90 @@ func TestEnqueueOnResourceLabelsChange(t *testing.T) {
 }
 
 //nolint:hypershiftlinter // testfuncstructure: behavioral subtests of the update-event handler, companion to TestEnqueueOnResourceLabelsChange
+func TestEnqueueOnConsolePlacementTransition(t *testing.T) {
+	const namespace = "clusters-example"
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, hyperv1.AddToScheme(scheme))
+	psc := &hyperv1.GCPPrivateServiceConnect{ObjectMeta: metav1.ObjectMeta{Name: "psc", Namespace: namespace}}
+	reconciler := &GCPPrivateServiceConnectReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(psc).Build(),
+	}
+
+	withCondition := func(status metav1.ConditionStatus) *hyperv1.HostedControlPlane {
+		return &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: namespace},
+			Status: hyperv1.HostedControlPlaneStatus{Conditions: []metav1.Condition{{
+				Type:   string(hyperv1.ValidConsoleConfiguration),
+				Status: status,
+			}}},
+		}
+	}
+
+	t.Run("when the ValidConsoleConfiguration condition transitions, it should enqueue", func(t *testing.T) {
+		queue := &capturePSCQueue{}
+		reconciler.enqueueOnAccessOrResourceLabelsChange(logr.Discard())(context.Background(), event.UpdateEvent{
+			ObjectOld: withCondition(metav1.ConditionFalse),
+			ObjectNew: withCondition(metav1.ConditionTrue),
+		}, queue)
+
+		require.Equal(t, []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: namespace, Name: "psc"}}}, queue.items)
+	})
+
+	t.Run("when the ValidConsoleConfiguration condition is unchanged, it should not enqueue", func(t *testing.T) {
+		queue := &capturePSCQueue{}
+		reconciler.enqueueOnAccessOrResourceLabelsChange(logr.Discard())(context.Background(), event.UpdateEvent{
+			ObjectOld: withCondition(metav1.ConditionTrue),
+			ObjectNew: withCondition(metav1.ConditionTrue),
+		}, queue)
+
+		require.Empty(t, queue.items)
+	})
+
+	t.Run("when the condition disappears on opt-out, it should enqueue", func(t *testing.T) {
+		queue := &capturePSCQueue{}
+		reconciler.enqueueOnAccessOrResourceLabelsChange(logr.Discard())(context.Background(), event.UpdateEvent{
+			ObjectOld: withCondition(metav1.ConditionTrue),
+			ObjectNew: &hyperv1.HostedControlPlane{ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: namespace}},
+		}, queue)
+
+		require.Equal(t, []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: namespace, Name: "psc"}}}, queue.items)
+	})
+}
+
 //nolint:hypershiftlinter // testfuncstructure: behavioral subtests of the console Route watch mapping
+func TestEnqueueOnConsoleRouteChange(t *testing.T) {
+	const namespace = "clusters-example"
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, hyperv1.AddToScheme(scheme))
+	require.NoError(t, routev1.AddToScheme(scheme))
+	psc := &hyperv1.GCPPrivateServiceConnect{ObjectMeta: metav1.ObjectMeta{Name: "psc", Namespace: namespace}}
+	reconciler := &GCPPrivateServiceConnectReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(psc).Build(),
+	}
+
+	t.Run("when a console operand route changes, it should enqueue", func(t *testing.T) {
+		for _, name := range manifests.ConsoleOperandRouteNames() {
+			queue := &capturePSCQueue{}
+			reconciler.enqueueOnConsoleRouteChange(context.Background(), &routev1.Route{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+			}, queue)
+
+			require.Equal(t, []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: namespace, Name: "psc"}}}, queue.items, "route %s", name)
+		}
+	})
+
+	t.Run("when another route changes, it should not enqueue", func(t *testing.T) {
+		queue := &capturePSCQueue{}
+		reconciler.enqueueOnConsoleRouteChange(context.Background(), &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{Name: "oauth", Namespace: namespace},
+		}, queue)
+
+		require.Empty(t, queue.items)
+	})
+}
+
 func TestReconcilePSCEndpointCreatesThenLabelsForwardingRule(t *testing.T) {
 	const (
 		customerProject       = "customer-project"
@@ -956,18 +1040,35 @@ func TestHCPExternalNamesGCP(t *testing.T) {
 		Reason: "ConsoleConfigurationValid",
 	}}
 
-	consoleRoutes := func(withHosts bool) []client.Object {
-		var objs []client.Object
-		for _, name := range []string{"console", "downloads"} {
-			route := &routev1.Route{
-				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "clusters-test"},
-			}
-			if withHosts {
-				route.Spec.Host = name + ".example.com"
-			}
-			objs = append(objs, route)
+	// placedHCP builds an HCP whose console placement gate passes and whose
+	// platform hostnames derive from the API endpoint (api.example.com ->
+	// console.example.com, downloads.example.com).
+	placedHCP := func() *hyperv1.HostedControlPlane {
+		return &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test"},
+			Status: hyperv1.HostedControlPlaneStatus{
+				Conditions:           placementCondition,
+				ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"},
+			},
 		}
-		return objs
+	}
+
+	// consoleRoutes seeds the console and downloads Routes in the fake client.
+	// The resolution must not depend on them: the platform never publishes a
+	// custom hostname, so the seeded hosts are deliberately different from the
+	// platform hostnames in the custom-host cases below.
+	consoleRoutes := func(consoleHost, downloadsHost string) []client.Object {
+		return []client.Object{
+			routeHost("console", consoleHost),
+			routeHost("downloads", downloadsHost),
+		}
+	}
+
+	platformHostnames := func(consoleHostname string) map[string]string {
+		return map[string]string{
+			"console":   consoleHostname,
+			"downloads": "downloads" + strings.TrimPrefix(consoleHostname, "console"),
+		}
 	}
 
 	tests := []struct {
@@ -1035,41 +1136,42 @@ func TestHCPExternalNamesGCP(t *testing.T) {
 			},
 		},
 		{
-			name: "When console placement is enabled and the operand routes exist, it should return their hosts",
-			hcp: &hyperv1.HostedControlPlane{
-				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test"},
-				Status: hyperv1.HostedControlPlaneStatus{
-					Conditions: placementCondition,
-				},
-			},
-			objects: consoleRoutes(true),
-			expected: map[string]string{
-				"console":   "console.example.com",
-				"downloads": "downloads.example.com",
-			},
+			name:     "When console placement is enabled, it should return the platform hostnames",
+			hcp:      placedHCP(),
+			objects:  consoleRoutes("console.example.com", "downloads.example.com"),
+			expected: platformHostnames("console.example.com"),
 		},
 		{
-			name: "When console placement is enabled but the operand routes do not exist yet, it should return no console entries and no error",
+			name:     "When a custom hostname is active on the console Route, it should return only the platform hostname",
+			hcp:      placedHCP(),
+			objects:  consoleRoutes("custom.example.com", "downloads.example.com"),
+			expected: platformHostnames("console.example.com"),
+		},
+		{
+			name: "When spec.console.hostname is set, it should be the platform hostname",
+			hcp: func() *hyperv1.HostedControlPlane {
+				hcp := placedHCP()
+				hcp.Spec.Console = hyperv1.ConsoleConfig{Hostname: "console.explicit.example.com"}
+				return hcp
+			}(),
+			objects:  consoleRoutes("console.explicit.example.com", "downloads.explicit.example.com"),
+			expected: platformHostnames("console.explicit.example.com"),
+		},
+		{
+			name:     "When console placement is enabled but the operand routes do not exist yet, it should still return the platform hostnames",
+			hcp:      placedHCP(),
+			expected: platformHostnames("console.example.com"),
+		},
+		{
+			name: "When console placement is enabled but the platform hostname does not resolve, it should return no console entries and no error",
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test"},
 				Status: hyperv1.HostedControlPlaneStatus{
 					Conditions: placementCondition,
 				},
 			},
+			objects:  consoleRoutes("console.example.com", "downloads.example.com"),
 			expected: map[string]string{},
-		},
-		{
-			name: "When console placement is enabled but a route has no host, it should return only the other entry",
-			hcp: &hyperv1.HostedControlPlane{
-				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test"},
-				Status: hyperv1.HostedControlPlaneStatus{
-					Conditions: placementCondition,
-				},
-			},
-			objects: []client.Object{routeHost("console", "console.example.com")},
-			expected: map[string]string{
-				"console": "console.example.com",
-			},
 		},
 		{
 			name: "When console placement is requested but the gate is not passing, it should not return the console entries",
@@ -1083,7 +1185,7 @@ func TestHCPExternalNamesGCP(t *testing.T) {
 					}},
 				},
 			},
-			objects:  consoleRoutes(true),
+			objects:  consoleRoutes("console.example.com", "downloads.example.com"),
 			expected: map[string]string{},
 		},
 		{
@@ -1091,7 +1193,7 @@ func TestHCPExternalNamesGCP(t *testing.T) {
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test"},
 			},
-			objects:  consoleRoutes(true),
+			objects:  consoleRoutes("console.example.com", "downloads.example.com"),
 			expected: map[string]string{},
 		},
 	}
@@ -1105,7 +1207,7 @@ func TestHCPExternalNamesGCP(t *testing.T) {
 				Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.objects...).Build(),
 			}
 
-			result, err := r.hcpExternalNamesGCP(context.Background(), tt.hcp)
+			result, err := r.hcpExternalNamesGCP(tt.hcp)
 			require.NoError(t, err)
 			assert.Equal(t, tt.expected, result)
 		})
@@ -1133,6 +1235,13 @@ func TestReconcileExternalServiceGCP(t *testing.T) {
 			targetIP:             "10.0.1.5",
 			expectedExternalName: "10.0.1.5",
 			expectedAnnotation:   "api.my-custom-domain.com",
+		},
+		{
+			name:                 "When configuring the console service it should publish only the platform hostname",
+			hostName:             "console.example.com",
+			targetIP:             "10.20.30.40",
+			expectedExternalName: "10.20.30.40",
+			expectedAnnotation:   "console.example.com",
 		},
 		{
 			name:                 "When configuring OAuth service it should handle different hostname",
