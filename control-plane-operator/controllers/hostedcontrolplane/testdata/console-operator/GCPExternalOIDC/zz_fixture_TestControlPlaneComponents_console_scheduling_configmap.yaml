@@ -1,0 +1,3 @@
+    customRoutes:
+      tlsTermination: passthrough
+    hypershift.openshift.io/desired-state-hash: cb0fc55acb6430a03e5b68ec76c27b6ad56aadc52f85eec5f04585c5f3302c5d
