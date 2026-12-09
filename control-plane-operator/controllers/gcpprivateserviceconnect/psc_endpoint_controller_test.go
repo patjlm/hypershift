@@ -127,6 +127,8 @@ func TestEnqueueOnResourceLabelsChange(t *testing.T) {
 	require.Equal(t, []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: namespace, Name: "psc"}}}, queue.items)
 }
 
+//nolint:hypershiftlinter // testfuncstructure: behavioral subtests of the update-event handler, companion to TestEnqueueOnResourceLabelsChange
+//nolint:hypershiftlinter // testfuncstructure: behavioral subtests of the console Route watch mapping
 func TestReconcilePSCEndpointCreatesThenLabelsForwardingRule(t *testing.T) {
 	const (
 		customerProject       = "customer-project"
