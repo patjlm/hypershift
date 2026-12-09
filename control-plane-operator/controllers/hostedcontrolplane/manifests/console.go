@@ -131,6 +131,18 @@ const (
 	// serviceCAConfigMapName is the operand's service CA bundle ConfigMap.
 	// It is distinct from the CPO's own service-serving-ca ConfigMap.
 	serviceCAConfigMapName = "service-ca"
+	// The fixed destinations of the guest-config copies the console-operator
+	// syncs into the HCP namespace (see its LogoCopyDestinations and
+	// ProviderCAConfigMapName): one per custom-logo slot, plus the OIDC
+	// provider CA. Fixed names, so the opt-out cleanup can enumerate them
+	// with the operand's own ConfigMaps.
+	consoleCustomLogoMastheadConfigMapName      = "console-custom-logo-masthead"
+	consoleCustomLogoMastheadDarkConfigMapName  = "console-custom-logo-masthead-dark"
+	consoleCustomLogoMastheadLightConfigMapName = "console-custom-logo-masthead-light"
+	consoleCustomLogoFaviconConfigMapName       = "console-custom-logo-favicon"
+	consoleCustomLogoFaviconDarkConfigMapName   = "console-custom-logo-favicon-dark"
+	consoleCustomLogoFaviconLightConfigMapName  = "console-custom-logo-favicon-light"
+	consoleOIDCProviderCAConfigMapName          = "console-oidc-provider-ca"
 	// sessionSecretName is the operand's browser session secret.
 	sessionSecretName = "session-secret"
 	// consoleOAuthConfigSecretName is the operand's OAuth client secret.
@@ -154,8 +166,10 @@ const (
 )
 
 // ConsoleOperatorManagedCopyAnnotation is the ownership mark the
-// console-operator stamps on every copy it creates (the custom-certificate
-// carries and its fixed-name guest syncs). The constant must stay identical
+// console-operator stamps on the custom-certificate carries it writes
+// (staged and effective — its only marked copies; the custom-logo and
+// OIDC provider CA ConfigMap copies are unmarked fixed-name applies,
+// removed by name at opt-out). The constant must stay identical
 // to the console-operator's (see its copy sync guard); the CPO uses it to
 // delete a carry secret at opt-out only when the console-operator actually
 // wrote it, so a foreign object that merely shares a carry's name survives.
@@ -166,9 +180,9 @@ const ConsoleOperatorManagedCopyAnnotation = "console.operator.openshift.io/mana
 // writes in the HCP namespace from user-provided certificate sources after
 // validation. Unlike the operand's own fixed-name secrets, these are only
 // deleted at opt-out when they carry the console-operator's managed-copy
-// mark (ConsoleOperatorManagedCopyAnnotation): the operator's ownership
-// guard can refuse to claim a name a foreign object already occupies, and
-// that object must not be removed by the CPO.
+// mark (ConsoleOperatorManagedCopyAnnotation): the mark is the operator's
+// ownership signal, and a foreign object that merely shares a carry's name
+// carries none — it must not be removed by the CPO.
 
 // ConsoleOperandDeployment returns the console Deployment the
 // console-operator creates in the HCP namespace.
@@ -219,10 +233,11 @@ func DownloadsOperandPodDisruptionBudget(namespace string) *policyv1.PodDisrupti
 }
 
 // ConsoleOperandConfigMaps returns the ConfigMaps the console-operator
-// operand creates in the HCP namespace by fixed name. ConfigMaps the
-// operator syncs from the guest under guest-chosen names (custom logos, the
-// OIDC provider CA) are not enumerable here; their cleanup rides on the
-// console-operator switching those syncs to fixed names.
+// operand creates in the HCP namespace by fixed name: its own operand
+// ConfigMaps and the fixed destinations of its guest-config copies (the
+// per-slot custom-logo names and the OIDC provider CA — fixed names since
+// the operator's static-copies round, so they are enumerable and their
+// opt-out cleanup rides here with the rest).
 func ConsoleOperandConfigMaps(namespace string) []*corev1.ConfigMap {
 	names := []string{
 		consoleConfigConfigMapName,
@@ -230,6 +245,13 @@ func ConsoleOperandConfigMaps(namespace string) []*corev1.ConfigMap {
 		oauthServingCertConfigMapName,
 		defaultIngressCertConfigMapName,
 		serviceCAConfigMapName,
+		consoleCustomLogoMastheadConfigMapName,
+		consoleCustomLogoMastheadDarkConfigMapName,
+		consoleCustomLogoMastheadLightConfigMapName,
+		consoleCustomLogoFaviconConfigMapName,
+		consoleCustomLogoFaviconDarkConfigMapName,
+		consoleCustomLogoFaviconLightConfigMapName,
+		consoleOIDCProviderCAConfigMapName,
 	}
 	result := make([]*corev1.ConfigMap, 0, len(names))
 	for _, name := range names {
